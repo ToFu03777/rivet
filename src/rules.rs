@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn matching() {
-        let m = h(1, "GitHub", "noreply@github.com", "Toni <toni@x.de>, team@x.de", "[rivet] CI: build failed");
+        let m = h(1, "GitHub", "noreply@github.com", "Eva <eva@x.de>, team@x.de", "[rivet] CI: build failed");
         let mut r = Rule::new();
         r.conds = vec![Cond { field: Field::From, op: Op::EndsWith, value: "@GitHub.com".into() }];
         r.move_to = "Projekte/CI".into();
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn evaluate_and_stop() {
-        let m = h(1, "Lena", "lena@firma.de", "toni@x.de", "Urlaub");
+        let m = h(1, "Lena", "lena@firma.de", "eva@x.de", "Urlaub");
         let a = Rule {
             conds: vec![Cond { field: Field::From, op: Op::EndsWith, value: "firma.de".into() }],
             move_to: "Firma".into(),
@@ -383,20 +383,20 @@ mod tests {
             ..Rule::new()
         };
         let b = Rule { conds: vec![Cond { field: Field::Any, op: Op::Contains, value: "urlaub".into() }], delete: true, ..Rule::new() };
-        let o = evaluate(&[a.clone(), b.clone()], "toni@x.de", &m);
+        let o = evaluate(&[a.clone(), b.clone()], "eva@x.de", &m);
         assert_eq!(o.move_to.as_deref(), Some("Firma"));
         assert!(!o.delete);
         assert_eq!(o.replies, vec![(0, "Re: Urlaub".to_string(), "Bin im Urlaub".to_string())]);
         let other_acc = Rule { account: "andere@y.de".into(), ..a };
-        assert!(evaluate(&[other_acc, b], "toni@x.de", &m).delete);
+        assert!(evaluate(&[other_acc, b], "eva@x.de", &m).delete);
     }
 
     #[test]
     fn reply_safety() {
-        let own = vec!["toni@x.de".to_string()];
+        let own = vec!["eva@x.de".to_string()];
         assert_eq!(reply_target(&h(1, "Lena", "lena@firma.de", "", ""), &own).as_deref(), Some("lena@firma.de"));
         assert!(reply_target(&h(1, "GitHub", "noreply@github.com", "", ""), &own).is_none());
-        assert!(reply_target(&h(1, "Ich", "toni@x.de", "", ""), &own).is_none());
+        assert!(reply_target(&h(1, "Ich", "eva@x.de", "", ""), &own).is_none());
         assert!(reply_target(&h(1, "Daemon", "MAILER-DAEMON@x.de", "", ""), &own).is_none());
         let mut list = h(1, "Liste", "liste@x.de", "", "");
         list.automated = true;

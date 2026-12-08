@@ -36,8 +36,22 @@
 
 ## Installation
 
+Fertige Pakete unter [Releases](https://github.com/ToFu03777/rivet/releases):
+
+| System | Datei | Installieren |
+|---|---|---|
+| Arch, CachyOS, Manjaro, EndeavourOS | `rivet-<ver>-1-x86_64.pkg.tar.zst` | `sudo pacman -U rivet-*.pkg.tar.zst` |
+| Debian 11+, Ubuntu 20.04+, Mint | `rivet_<ver>_amd64.deb` | `sudo apt install ./rivet_*.deb` |
+| Fedora, openSUSE, RHEL/Alma/Rocky 9 | `rivet-<ver>-1.x86_64.rpm` | `sudo dnf install ./rivet-*.rpm` |
+| alle anderen (glibc ≥ 2.30) | `rivet-<ver>-x86_64-linux.tar.gz` | entpacken, `./install.sh` (oder `./install.sh --user`) |
+
+Für originalgetreue HTML-Mails zusätzlich WebKitGTK 4.1 installieren (Arch: `webkit2gtk-4.1`, Debian/Ubuntu: `libwebkit2gtk-4.1-0`).
+
+Aus dem Quelltext:
+
 ```sh
 ./packaging/install.sh     # baut und installiert nach ~/.local (inkl. Icon + Starter)
+./packaging/build.sh       # baut alle Pakete nach dist/ (braucht docker, für Arch makepkg)
 rivet
 ```
 

@@ -1,0 +1,21 @@
+# Arch Linux / CachyOS / Manjaro / EndeavourOS
+pkgname=rivet
+pkgver=@VER@
+pkgrel=1
+pkgdesc="@DESC@"
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libglvnd' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'wayland' 'hicolor-icon-theme')
+optdepends=(
+    'webkit2gtk-4.1: HTML-Mails originalgetreu anzeigen'
+    'bubblewrap: HTML-Ansicht in einer Sandbox'
+    'xdg-desktop-portal: Dateidialoge für Anhänge'
+    'xdg-utils: Anhänge mit dem Standardprogramm öffnen'
+)
+options=('!strip' '!debug')
+source=("rivet-$pkgver-x86_64-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cp -a "$srcdir/rivet-$pkgver-x86_64-linux/usr" "$pkgdir/"
+}
