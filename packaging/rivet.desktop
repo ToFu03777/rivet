@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rivet
+GenericName=E-Mail
+Comment=Schneller, stabiler Mail-Client mit Push und Anhängen
+Exec=rivet
+StartupWMClass=rivet
+Icon=rivet
+Terminal=false
+Categories=Network;Email;
+Keywords=Mail;E-Mail;IMAP;SMTP;

@@ -1,0 +1,50 @@
+[package]
+name = "rivet"
+version = "0.2.0"
+license = "MIT"
+repository = "https://github.com/ToFu03777/rivet"
+edition = "2021"
+description = "Schneller, stabiler Mail-Client (IMAP/SMTP) mit Push und Anhängen"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+dirs = "5"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+ego-tree = "0.10"
+egui-phosphor = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+imap = { version = "2.4", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+libc = "0.2"
+libloading = "0.8"
+mailparse = "0.15"
+mime_guess = "2"
+notify-rust = "4"
+raw-window-handle = "0.6"
+# gleiche Version wie eframe – nur für die Wahl X11/Wayland
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
+rfd = "0.18"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+webpki-roots = "1"
+
+[features]
+# Nur für lokale Ende-zu-Ende-Tests: unverschlüsselt zu 127.0.0.1 (RIVET_TEST_PLAIN=1)
+testing = []
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+# imap 2.4 nutzt imap-proto 0.10.2; die lokale Kopie entfernt nur die überzähligen
+# Semikolons in Makros, die künftige Rust-Versionen als Fehler werten.
+[patch.crates-io]
+imap-proto = { path = "vendor/imap-proto" }
+nom = { path = "vendor/nom" }

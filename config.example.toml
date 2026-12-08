@@ -1,0 +1,23 @@
+# Speicherort: ~/.config/rivet/config.toml  (oder Pfad in $RIVET_CONFIG)
+name  = "Max Mustermann"
+email = "max@example.com"
+
+# optional
+sent_folder  = "Sent"    # gesendete Mails werden hier per IMAP abgelegt
+trash_folder = "Trash"   # gelöschte Mails werden hierhin kopiert
+fetch_limit  = 300       # wie viele der neuesten Mails pro Ordner geladen werden
+poll_seconds = 60        # Abstand für die Prüfung auf neue Mails
+signature    = "Max Mustermann\nwww.example.com"
+
+[imap]
+host = "imap.example.com"
+port = 993               # nur TLS (993)
+user = "max@example.com"
+# Entweder password = "..." (dann: chmod 600 config.toml) oder besser:
+password_cmd = "pass show mail/example"
+
+[smtp]
+host = "smtp.example.com"
+port = 465               # 465 = TLS, 587 = STARTTLS (wird automatisch erkannt)
+user = "max@example.com"
+# kein Passwort angegeben -> das IMAP-Passwort wird verwendet
