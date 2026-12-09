@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/rivet-icon-256.png" width="128" alt="Rivet-Icon"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/rivet-wordmark-dark.svg"><img src="assets/rivet-wordmark.svg" width="333" alt="Rivet"></picture></p>
 <h1 align="center">rivet</h1>
 <p align="center">Schneller, stabiler Mail-Client in Rust (egui) – mit Push und Anhängen.</p>
 
@@ -105,9 +105,13 @@ Eingebunden über `[patch.crates-io]` in `Cargo.toml`.
 
 ## Logos
 
-Alle Varianten liegen in `assets/`. Farben: Rost `#B7410E` · Glut `#F97316` · Creme `#FFF4E8` · Kohle `#1C1917` · Stein `#57534E`.
+Alle Varianten liegen in `assets/`: Icon (`rivet-icon.svg`, ab ~40 px), vereinfachtes Icon für kleine Größen
+(`rivet-icon-small.svg`), jeweils mit `-dark`-Variante für dunkle Hintergründe, Schriftzug (`rivet-wordmark*.svg`),
+PNG von 16 bis 1024 px und `rivet.ico`. `assets/app/` enthält die daraus gerenderten Grafiken für die Oberfläche.
+Farben: Rost `#B5562E` (dunkel `#C96A40`) · Grün `#3F8F7F` (dunkel `#4FA893`) · Tiefgrün `#2C6A5E` · Niete `#8A4A2A` ·
+Schrift `#1B1F1E` / `#F4F1EA`.
 Symbole: [Phosphor Icons](https://phosphoricons.com) (MIT).
-Schriften: Inter und Space Grotesk (SIL OFL 1.1), eingebettet, siehe `assets/fonts/README.md`.
+Schrift: Inter (SIL OFL 1.1), eingebettet, siehe `assets/fonts/README.md`.
 
 ## Lizenz
 

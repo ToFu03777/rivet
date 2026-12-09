@@ -3297,10 +3297,9 @@ fn bold() -> egui::FontFamily {
 fn setup_fonts(ctx: &egui::Context) {
     use egui::{FontData, FontFamily};
     let mut fonts = egui::FontDefinitions::default();
-    // Markenschriften (SIL OFL, siehe assets/fonts): Inter für die Oberfläche, Space Grotesk für die Wortmarke
+    // Schrift (SIL OFL, siehe assets/fonts): Inter für die Oberfläche; der Schriftzug ist eine Grafik
     fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
     fonts.font_data.insert("inter-semibold".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
-    fonts.font_data.insert("space-grotesk".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf"))));
     if let Some(v) = fonts.families.get_mut(&FontFamily::Proportional) {
         v.insert(0, "inter".into());
     }
@@ -3335,66 +3334,60 @@ fn setup_fonts(ctx: &egui::Context) {
     };
     fonts.families.insert(FontFamily::Proportional, family("inter"));
     fonts.families.insert(bold(), family("inter-semibold"));
-    fonts.families.insert(FontFamily::Name("wordmark".into()), family("space-grotesk"));
     ctx.set_fonts(fonts);
 }
 
-/// Das App-Icon als Vektorgrafik (gleiche Geometrie wie assets/rivet-icon.svg, Raster 120).
-fn logo(ui: &mut Ui, size: f32, t: &Theme) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let s = size / 120.0;
-    let at = |x: f32, y: f32| Pos2::new(rect.left() + x * s, rect.top() + y * s);
-    let rust = Color32::from_rgb(0xB7, 0x41, 0x0E);
-    let cream = Color32::from_rgb(0xFF, 0xF4, 0xE8);
-    let bg = if t.dark && t.name == "Rivet" { Color32::from_rgb(0x29, 0x25, 0x24) } else { rust };
-    let core = if t.dark && t.name == "Rivet" { Color32::from_rgb(0xF9, 0x73, 0x16) } else { cream };
-    p.rect_filled(rect, 28.0 * s, bg);
-    let w = (if size < 40.0 { 9.0 } else { 6.0 }) * s;
-    let env = Rect::from_min_max(at(22.0, 34.0), at(98.0, 88.0));
-    p.rect_stroke(env, 7.0 * s, Stroke::new(w, cream), egui::StrokeKind::Middle);
-    let stroke = Stroke::new(w, cream);
-    p.line_segment([at(25.0, 39.0), at(60.0, 66.0)], stroke);
-    p.line_segment([at(60.0, 66.0), at(95.0, 39.0)], stroke);
-    p.circle_filled(at(60.0, 66.0), 7.5 * s, core);
-    if size >= 60.0 {
-        p.circle_filled(at(60.0, 66.0), 2.8 * s, bg);
+/// Logo-Grafik als Textur (einmal geladen, mit Mipmaps für scharfe kleine Größen)
+fn brand_tex(ctx: &egui::Context, name: &'static str, png: &'static [u8]) -> egui::TextureHandle {
+    let id = Id::unique(("brand", name));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
     }
+    let img = image::load_from_memory(png).map(|i| i.to_rgba8()).unwrap_or_default();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    let t = ctx.load_texture(name, ci, opts);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
 }
 
+/// Das App-Icon (assets/rivet-icon*.svg); unter ~40 px die vereinfachte Variante mit dickeren Linien
+fn logo(ui: &mut Ui, size: f32, t: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let small = size * ui.ctx().pixels_per_point() <= 40.0;
+    let tex = match (small, t.dark) {
+        (true, false) => brand_tex(ui.ctx(), "icon-small", include_bytes!("../assets/app/icon-small.png")),
+        (true, true) => brand_tex(ui.ctx(), "icon-small-dark", include_bytes!("../assets/app/icon-small-dark.png")),
+        (false, false) => brand_tex(ui.ctx(), "icon", include_bytes!("../assets/app/icon.png")),
+        (false, true) => brand_tex(ui.ctx(), "icon-dark", include_bytes!("../assets/app/icon-dark.png")),
+    };
+    ui.painter().image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Einfarbige Umrissform des Icons (leere Ansichten)
 fn logo_mono(ui: &mut Ui, size: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
     let s = size / 120.0;
     let at = |x: f32, y: f32| Pos2::new(rect.left() + x * s, rect.top() + y * s);
-    let st = Stroke::new(7.0 * s, color);
-    p.rect_stroke(Rect::from_min_max(at(16.0, 28.0), at(104.0, 92.0)), 8.0 * s, st, egui::StrokeKind::Middle);
-    p.line_segment([at(20.0, 34.0), at(60.0, 64.0)], st);
-    p.line_segment([at(60.0, 64.0), at(100.0, 34.0)], st);
-    p.circle_filled(at(60.0, 64.0), 8.0 * s, color);
+    let st = Stroke::new(6.0 * s, color);
+    p.rect_stroke(Rect::from_min_max(at(12.0, 28.0), at(108.0, 100.0)), 6.0 * s, st, egui::StrokeKind::Middle);
+    p.add(egui::Shape::line(vec![at(14.0, 31.0), at(60.0, 66.0), at(106.0, 31.0)], st));
+    p.line_segment([at(62.0, 100.0), at(108.0, 54.0)], st);
+    p.circle_filled(at(60.0, 66.0), 9.0 * s, color);
 }
 
-/// Wortmarke "rivet" in Space Grotesk Bold – der i-Punkt ist eine Niete.
+/// Schriftzug „rivet“ (assets/rivet-wordmark*.svg, ohne Icon); `size` wie eine Schriftgröße
 fn wordmark(ui: &mut Ui, size: f32, t: &Theme) {
-    let font = FontId::new(size, egui::FontFamily::Name("wordmark".into()));
-    let ink = t.text;
-    let p = ui.painter();
-    let g1 = p.layout_no_wrap("r".into(), font.clone(), ink);
-    let g2 = p.layout_no_wrap("ı".into(), font.clone(), ink);
-    let g3 = p.layout_no_wrap("vet".into(), font, ink);
-    let tight = -size * 0.03; // letter-spacing -0.03em wie im Brand-Board
-    let w = g1.size().x + g2.size().x + g3.size().x + 2.0 * tight;
-    let h = g1.size().y;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    let p = ui.painter();
-    let x2 = rect.left() + g1.size().x + tight;
-    let x3 = x2 + g2.size().x + tight;
-    let stem_center = x2 + g2.size().x / 2.0;
-    p.galley(Pos2::new(rect.left(), rect.top()), g1, ink);
-    p.galley(Pos2::new(x2, rect.top()), g2, ink);
-    p.galley(Pos2::new(x3, rect.top()), g3, ink);
-    let dot = if t.dark { Color32::from_rgb(0xF9, 0x73, 0x16) } else { Color32::from_rgb(0xB7, 0x41, 0x0E) };
-    p.circle_filled(Pos2::new(stem_center, rect.top() + h * 0.24), size * 0.12, dot);
+    let tex = if t.dark {
+        brand_tex(ui.ctx(), "wordmark-dark", include_bytes!("../assets/app/wordmark-text-dark.png"))
+    } else {
+        brand_tex(ui.ctx(), "wordmark", include_bytes!("../assets/app/wordmark-text.png"))
+    };
+    let [w, h] = tex.resolution();
+    let height = size * 0.95;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(height * w as f32 / h as f32, height), Sense::hover());
+    ui.painter().image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 }
 
 fn accent_button(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {

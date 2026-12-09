@@ -25,13 +25,12 @@ BIN=$ROOT/target/compat/release/rivet
 echo "== Dateibaum"
 install -Dm755 "$BIN" "$STAGE/usr/bin/rivet"
 install -Dm644 packaging/rivet.desktop "$STAGE/usr/share/applications/rivet.desktop"
-for s in 128 256 512; do
+for s in 16 24 32 48 64 128 256 512; do
     install -Dm644 "assets/rivet-icon-$s.png" "$STAGE/usr/share/icons/hicolor/${s}x${s}/apps/rivet.png"
 done
 install -Dm644 assets/rivet-icon.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/rivet.svg"
 install -Dm644 LICENSE "$STAGE/usr/share/licenses/rivet/LICENSE"
 install -Dm644 assets/fonts/OFL-Inter.txt "$STAGE/usr/share/licenses/rivet/OFL-Inter.txt"
-install -Dm644 assets/fonts/OFL-SpaceGrotesk.txt "$STAGE/usr/share/licenses/rivet/OFL-SpaceGrotesk.txt"
 install -Dm644 README.md "$STAGE/usr/share/doc/rivet/README.md"
 install -Dm644 config.example.toml "$STAGE/usr/share/doc/rivet/config.example.toml"
 
