@@ -202,7 +202,7 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.spacing.interact_size.y = 28.0;
-        s.spacing.window_margin = Margin::same(16);
+        s.spacing.window_margin = Margin::same(20);
         s.spacing.menu_margin = Margin::same(6);
         s.spacing.scroll.bar_width = 8.0;
         s.spacing.scroll.floating = true;

@@ -550,9 +550,55 @@ pub fn decode_utf7(s: &str) -> String {
     out
 }
 
+/// Ordnername für IMAP (modifiziertes UTF-7, RFC 3501): "Entwürfe" → "Entw&APw-rfe"
+pub fn encode_utf7(s: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    let mut out = String::with_capacity(s.len());
+    let mut run: Vec<u16> = vec![];
+    let flush = |run: &mut Vec<u16>, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        out.push('&');
+        let bytes: Vec<u8> = run.iter().flat_map(|u| u.to_be_bytes()).collect();
+        for chunk in bytes.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..=chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        out.push('-');
+        run.clear();
+    };
+    for c in s.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut run, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            run.extend(c.encode_utf16(&mut [0; 2]).iter());
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf7_encode_roundtrip() {
+        assert_eq!(encode_utf7("Entwürfe"), "Entw&APw-rfe");
+        assert_eq!(encode_utf7("A&B"), "A&-B");
+        for n in ["Rechnungen 2026", "Grüße/Übersicht", "日本語", "a😀b", "Straße & Co"] {
+            assert_eq!(decode_utf7(&encode_utf7(n)), n);
+        }
+    }
 
     #[test]
     fn utf7() {

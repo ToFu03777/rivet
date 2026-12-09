@@ -18,16 +18,19 @@ pub enum Field {
     To,
     Subject,
     Any,
+    /// Mailtext (sucht der Server, nur „enthält“ / „enthält nicht“)
+    Body,
 }
 
 impl Field {
-    pub const ALL: [Field; 4] = [Field::From, Field::To, Field::Subject, Field::Any];
+    pub const ALL: [Field; 5] = [Field::From, Field::To, Field::Subject, Field::Any, Field::Body];
     pub fn label(self) -> &'static str {
         match self {
             Field::From => "Von",
             Field::To => "An/Cc",
             Field::Subject => "Betreff",
             Field::Any => "Von, An oder Betreff",
+            Field::Body => "Mailtext",
         }
     }
 }
@@ -148,12 +151,37 @@ impl Rule {
     }
 }
 
+/// Alle Begriffe, nach denen der Server im Mailtext suchen soll
+pub fn body_terms(rules: &[Rule]) -> Vec<String> {
+    let mut v: Vec<String> = rules
+        .iter()
+        .filter(|r| r.enabled)
+        .flat_map(|r| r.conds.iter())
+        .filter(|c| c.field == Field::Body && !c.value.trim().is_empty())
+        .map(|c| c.value.trim().to_lowercase())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Vorlage: Newsletter am Abmelde-Link im Text erkennen und einsortieren
+pub fn newsletter_rule(move_to: String) -> Rule {
+    let c = |v: &str| Cond { field: Field::Body, op: Op::Contains, value: v.into() };
+    Rule { name: "Newsletter einsortieren".into(), match_all: false, conds: vec![c("unsubscribe"), c("abmelden")], move_to, ..Rule::new() }
+}
+
 fn cond_matches(c: &Cond, h: &Header) -> bool {
     let v = c.value.trim().to_lowercase();
+    if c.field == Field::Body {
+        let hit = h.body_hits.contains(&v);
+        return if c.op == Op::NotContains { !hit } else { hit };
+    }
     let texts: Vec<String> = match c.field {
         Field::From => vec![format!("{} <{}>", h.from, h.from_email).to_lowercase(), h.from_email.to_lowercase()],
         Field::To => vec![h.to.to_lowercase()],
         Field::Subject => vec![h.subject.to_lowercase()],
+        Field::Body => vec![], // oben behandelt
         Field::Any => vec![
             format!("{} <{}>", h.from, h.from_email).to_lowercase(),
             h.from_email.to_lowercase(),
@@ -349,6 +377,7 @@ mod tests {
             message_id: "<m@x>".into(),
             references: String::new(),
             automated: false,
+            body_hits: vec![],
         }
     }
 
@@ -419,5 +448,18 @@ mod tests {
         // UIDs neu vergeben
         assert!(s.take_new("t@x.de", &[h(2, "", "a@b", "", "")]).is_empty());
         assert_eq!(s.last_uid["t@x.de"], 2);
+    }
+
+    #[test]
+    fn body_condition_uses_server_hits() {
+        let rules = vec![newsletter_rule("Newsletter".into())];
+        assert_eq!(body_terms(&rules), vec!["abmelden".to_string(), "unsubscribe".to_string()]);
+        let mut news = h(1, "Shop", "news@shop.de", "t@x.de", "Angebote");
+        news.body_hits = vec!["unsubscribe".into()];
+        let plain = h(2, "Anna", "anna@x.de", "t@x.de", "Hallo");
+        assert_eq!(evaluate(&rules, "t@x.de", &news).move_to.as_deref(), Some("Newsletter"));
+        assert_eq!(evaluate(&rules, "t@x.de", &plain).move_to, None);
+        let not = Rule { conds: vec![Cond { field: Field::Body, op: Op::NotContains, value: "Unsubscribe".into() }], move_to: "X".into(), ..Rule::new() };
+        assert!(not.matches(&plain) && !not.matches(&news));
     }
 }

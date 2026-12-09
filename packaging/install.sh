@@ -2,6 +2,12 @@
 # Installiert rivet für den aktuellen Benutzer (~/.local).
 set -eu
 cd "$(dirname "$0")/.."
+# Ein Paket (/usr/bin/rivet) und diese Installation würden sich verdecken: ~/.local/bin steht im PATH vorn
+if [ -x /usr/bin/rivet ] && [ "${1:-}" != "--force" ]; then
+  echo "Rivet ist schon als Paket installiert (/usr/bin/rivet). Die Kopie in ~/.local würde es verdecken." >&2
+  echo "Paket aktualisieren statt dessen, oder mit --force trotzdem installieren." >&2
+  exit 1
+fi
 cargo build --release
 install -Dm755 target/release/rivet           "$HOME/.local/bin/rivet"
 install -Dm644 packaging/rivet.desktop        "$HOME/.local/share/applications/rivet.desktop"

@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as ic;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         mpsc::{self, Receiver},
@@ -44,6 +44,36 @@ enum SettingsTab {
 
 /// Nachricht = (Konto, UID); der Ordner ergibt sich aus der aktuellen Ansicht
 type Mk = (usize, u32);
+
+/// Nachricht, die gerade auf einen Ordner gezogen wird
+#[derive(Clone)]
+/// Gezogene Mails (alle aus einem Konto, wenn mehrere markiert sind)
+struct MailDrag(Vec<Mk>);
+
+/// Ordner anlegen, umbenennen oder löschen (Konto, Art, Eingabe)
+struct FolderDlg {
+    acc: usize,
+    kind: FolderOp,
+    text: String,
+    focus: bool,
+}
+
+/// Aktion aus einem Kontextmenü der Seitenleiste
+enum SideAct {
+    /// Konto, Ordner (None = Posteingang aller Konten), gelesen?
+    MarkAll(Option<usize>, Option<String>, bool),
+    /// Regel anlegen, die in diesen Ordner einsortiert (None = leere Regel)
+    Rule(usize, Option<String>),
+    Folder(FolderDlg),
+    Rules,
+}
+
+enum FolderOp {
+    /// neuer Ordner, optional unter diesem Oberordner (IMAP-Name)
+    New(Option<String>),
+    Rename(String),
+    Delete(String),
+}
 
 /// Ein eingerichtetes Konto mit eigener Verbindung
 struct Acct {
@@ -202,6 +232,10 @@ pub struct RivetApp {
     search: String,
     only_unread: bool,
     selected: Option<Mk>,
+    /// Mehrfachauswahl (Strg/Umschalt+Klick); leer = nur `selected`
+    marked: Vec<Mk>,
+    /// Zwischengespeicherte Listen (und geöffnete Mails) anderer Ordner: (Konto bzw. MAX = alle, Ordner)
+    stash: HashMap<(usize, String), (Vec<Header>, HashMap<Mk, Arc<Message>>)>,
     bodies: HashMap<Mk, Arc<Message>>,
     loading: Option<Mk>,
     pending_reply: Option<(Mk, Kind)>,
@@ -228,7 +262,8 @@ pub struct RivetApp {
     form_idx: Option<usize>,
     /// „Konto entfernen“ wurde einmal geklickt (Bestätigung ausstehend)
     confirm_remove: bool,
-    confirm_delete: Option<Mk>,
+    confirm_delete: Option<Vec<Mk>>,
+    folder_dlg: Option<FolderDlg>,
     /// „Quelltext anzeigen“: (Betreff, Rohdaten)
     source: Option<(String, Arc<Vec<u8>>)>,
     focus_search: bool,
@@ -288,6 +323,8 @@ impl RivetApp {
             search: String::new(),
             only_unread: false,
             selected: None,
+            marked: Vec::new(),
+            stash: HashMap::new(),
             bodies: HashMap::new(),
             loading: None,
             pending_reply: None,
@@ -308,6 +345,7 @@ impl RivetApp {
             form_idx: None,
             confirm_remove: false,
             confirm_delete: None,
+            folder_dlg: None,
             source: None,
             focus_search: false,
             title: String::new(),
@@ -316,6 +354,7 @@ impl RivetApp {
             Ok(r) => app.rules = r,
             Err(e) => app.error(format!("{e:#}")),
         }
+        Self::sync_body_terms(&app.rules);
         match config::load_all() {
             Ok(list) => {
                 if let Some(c) = list.first() {
@@ -334,6 +373,7 @@ impl RivetApp {
     /// Alle Konten (neu) verbinden; die Ansicht beginnt beim gemeinsamen Posteingang.
     fn start_all(&mut self, list: Vec<Config>) {
         self.accts.clear(); // alte Threads beenden
+        self.stash.clear(); // Kontennummern können sich verschoben haben
         for c in list {
             let a = self.make_acct(c);
             self.accts.push(a);
@@ -384,14 +424,26 @@ impl RivetApp {
         self.info(format!("{} Verbinde …", ic::CIRCLE_NOTCH));
     }
 
-    /// Ansicht wechseln (Liste und Auswahl leeren)
+    fn view_slot(&self) -> (usize, String) {
+        (if self.unified { usize::MAX } else { self.acc }, self.current.clone())
+    }
+
+    /// Ansicht wechseln. Die bisherige Liste wird zwischengespeichert, eine schon einmal geöffnete
+    /// erscheint sofort wieder (der Server gleicht sie danach ab).
     fn reset_view(&mut self, acc: usize, unified: bool, folder: String) {
+        if !self.headers.is_empty() {
+            let slot = self.view_slot();
+            let (h, b) = (std::mem::take(&mut self.headers), std::mem::take(&mut self.bodies));
+            self.stash.insert(slot, (h, b));
+        }
         self.acc = acc;
         self.unified = unified;
         self.current = folder;
-        self.headers.clear();
-        self.bodies.clear();
+        let (h, b) = self.stash.remove(&self.view_slot()).unwrap_or_default();
+        self.headers = h;
+        self.bodies = b;
         self.selected = None;
+        self.marked.clear();
         self.loading = None;
         self.pending_reply = None;
         self.view_dirty = true;
@@ -479,11 +531,13 @@ impl RivetApp {
             match ev {
                 Ev::Online if valid => self.accts[acc].conn = Conn::Online,
                 Ev::Folders(f) if valid => self.accts[acc].folders = f,
-                Ev::Headers { folder, mut items } if valid => {
+                Ev::Headers { folder, mut items, cached } if valid => {
                     for h in &mut items {
                         h.acc = acc;
                     }
-                    if folder.eq_ignore_ascii_case(INBOX) {
+                    if folder.eq_ignore_ascii_case(INBOX) && cached {
+                        self.accts[acc].inbox_unread = items.iter().filter(|h| !h.seen).count();
+                    } else if folder.eq_ignore_ascii_case(INBOX) {
                         self.accts[acc].inbox_unread = items.iter().filter(|h| !h.seen).count();
                         let email = self.accts[acc].cfg.email.clone();
                         let new: Vec<Header> = self.rule_state.take_new(&email, &items).into_iter().cloned().collect();
@@ -515,6 +569,8 @@ impl RivetApp {
                                 self.selected = None;
                             }
                         }
+                        let hs = &self.headers;
+                        self.marked.retain(|m| hs.iter().any(|h| (h.acc, h.uid) == *m));
                         let unread = self.headers.iter().filter(|h| !h.seen).count();
                         self.info(format!("{} Nachrichten · {} ungelesen", self.headers.len(), unread));
                     }
@@ -665,21 +721,29 @@ impl RivetApp {
         }
     }
     fn select(&mut self, mk: Mk) {
+        self.marked.clear();
         self.selected = Some(mk);
         let folder = self.folder_of(mk.0);
         if !self.bodies.contains_key(&mk) {
             self.loading = Some(mk);
             self.cmd(mk.0, Cmd::Body(folder.clone(), mk.1));
         }
+        let preloaded = self.bodies.contains_key(&mk) && self.loading != Some(mk);
+        let mut tell_server = false;
         if let Some(h) = self.headers.iter_mut().find(|h| (h.acc, h.uid) == mk) {
             if !h.seen {
                 h.seen = true;
+                tell_server = preloaded;
                 if folder.eq_ignore_ascii_case(INBOX) {
                     if let Some(a) = self.accts.get_mut(mk.0) {
                         a.inbox_unread = a.inbox_unread.saturating_sub(1);
                     }
                 }
             }
+        }
+        // vorgeladener Text: der Server erfährt das Lesen sonst nicht (Cmd::Body setzt \Seen selbst)
+        if tell_server {
+            self.cmd(mk.0, Cmd::Store(folder, vec![mk.1], "+FLAGS.SILENT (\\Seen)".into()));
         }
     }
     fn move_selection(&mut self, delta: isize) {
@@ -707,33 +771,251 @@ impl RivetApp {
         }
     }
 
-    fn toggle_seen(&mut self, mk: Mk) {
-        let folder = self.folder_of(mk.0);
-        if let Some(h) = self.headers.iter_mut().find(|h| (h.acc, h.uid) == mk) {
-            h.seen = !h.seen;
-            let seen = h.seen;
-            self.cmd(mk.0, Cmd::SetSeen(folder, mk.1, seen));
-            self.view_dirty = true;
+    /// Die Mails, auf die Aktionen wirken: Mehrfachauswahl, sonst die ausgewählte
+    fn picked(&self) -> Vec<Mk> {
+        if self.marked.is_empty() {
+            self.selected.into_iter().collect()
+        } else {
+            self.marked.clone()
         }
     }
-    fn delete(&mut self, mk: Mk) {
-        let pos = self.view.iter().position(|&i| (self.headers[i].acc, self.headers[i].uid) == mk);
-        self.cmd(mk.0, Cmd::Delete(self.folder_of(mk.0), mk.1));
-        self.headers.retain(|h| (h.acc, h.uid) != mk);
-        self.bodies.remove(&mk);
+    fn multi_sel(&self) -> bool {
+        self.marked.len() > 1
+    }
+
+    /// Klick in der Liste: normal = auswählen, Strg = dazu/weg, Umschalt = Bereich ab der Auswahl
+    fn click_row(&mut self, mk: Mk, m: egui::Modifiers) {
+        let pos = |s: &Self, k: Mk| s.view.iter().position(|&i| (s.headers[i].acc, s.headers[i].uid) == k);
+        if m.shift {
+            if let (Some(a), Some(b)) = (self.selected.and_then(|k| pos(self, k)), pos(self, mk)) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                self.marked = self.view[lo..=hi].iter().map(|&i| (self.headers[i].acc, self.headers[i].uid)).collect();
+                return; // `selected` bleibt Anker für den nächsten Umschalt+Klick
+            }
+        } else if m.command {
+            if self.marked.is_empty() {
+                self.marked.extend(self.selected);
+            }
+            if let Some(p) = self.marked.iter().position(|&k| k == mk) {
+                self.marked.remove(p);
+            } else {
+                self.marked.push(mk);
+            }
+            match self.marked.len() {
+                0 => self.selected = None,
+                1 => {
+                    let only = self.marked[0];
+                    self.select(only);
+                }
+                _ => self.selected = Some(mk),
+            }
+            return;
+        }
+        self.select(mk);
+    }
+
+    /// U / Knopf: sind ungelesene dabei, alle als gelesen markieren, sonst alle als ungelesen
+    fn toggle_seen_picked(&mut self) {
+        let p = self.picked();
+        let any_unread = self.headers.iter().any(|h| p.contains(&(h.acc, h.uid)) && !h.seen);
+        self.set_seen(&p, any_unread);
+    }
+
+    fn toggle_seen(&mut self, mk: Mk) {
+        let seen = self.headers.iter().find(|h| (h.acc, h.uid) == mk).is_some_and(|h| h.seen);
+        self.set_seen(&[mk], !seen);
+    }
+    /// Gelesen-Status mehrerer Mails setzen (ein Befehl je Konto)
+    fn set_seen(&mut self, mks: &[Mk], seen: bool) {
+        let mut by_acc: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for h in self.headers.iter_mut().filter(|h| mks.contains(&(h.acc, h.uid)) && h.seen != seen) {
+            h.seen = seen;
+            by_acc.entry(h.acc).or_default().push(h.uid);
+        }
+        for (acc, uids) in by_acc {
+            let folder = self.folder_of(acc);
+            if folder.eq_ignore_ascii_case(INBOX) {
+                if let Some(a) = self.accts.get_mut(acc) {
+                    a.inbox_unread = if seen { a.inbox_unread.saturating_sub(uids.len()) } else { a.inbox_unread + uids.len() };
+                }
+            }
+            let op = if seen { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" };
+            self.cmd(acc, Cmd::Store(folder, uids, op.into()));
+        }
+        self.view_dirty = true;
+    }
+    /// Mails aus der Liste nehmen und danach die nächste auswählen (falls die Auswahl betroffen war)
+    fn drop_rows(&mut self, mks: &[Mk]) {
+        let first = self.view.iter().position(|&i| mks.contains(&(self.headers[i].acc, self.headers[i].uid)));
+        let hit = self.selected.is_some_and(|s| mks.contains(&s)) || self.marked.iter().any(|m| mks.contains(m));
+        self.headers.retain(|h| !mks.contains(&(h.acc, h.uid)));
+        for m in mks {
+            self.bodies.remove(m);
+        }
+        self.marked.retain(|m| !mks.contains(m));
         self.view_dirty = true;
         self.rebuild_view();
-        if self.selected == Some(mk) {
+        if hit {
             self.selected = None;
-            if let Some(p) = pos {
-                if let Some(&i) = self.view.get(p.min(self.view.len().saturating_sub(1))) {
-                    let next = (self.headers[i].acc, self.headers[i].uid);
-                    self.select(next);
+            self.marked.clear();
+            if let Some(&i) = first.and_then(|p| self.view.get(p.min(self.view.len().saturating_sub(1)))) {
+                let next = (self.headers[i].acc, self.headers[i].uid);
+                self.select(next);
+            }
+        }
+    }
+    fn delete(&mut self, mks: &[Mk]) {
+        for &(acc, uid) in mks {
+            self.cmd(acc, Cmd::Delete(self.folder_of(acc), uid));
+        }
+        self.drop_rows(mks);
+        self.info(format!("{} {} gelöscht", ic::TRASH, count_label(mks.len())));
+    }
+    /// Alle Mails eines Ordners (None = Posteingang) eines Kontos (None = aller Konten) markieren
+    fn mark_all(&mut self, acc: Option<usize>, folder: Option<String>, seen: bool) {
+        let accs: Vec<usize> = match acc {
+            Some(a) => vec![a],
+            None => (0..self.accts.len()).collect(),
+        };
+        for a in accs {
+            let f = folder.clone().unwrap_or_else(|| INBOX.to_string());
+            // sofort anzeigen, der Server bestätigt mit neu geladenen Kopfzeilen
+            if self.in_view(a, &f) {
+                for h in self.headers.iter_mut().filter(|h| h.acc == a) {
+                    h.seen = seen;
+                }
+                self.view_dirty = true;
+            }
+            if f.eq_ignore_ascii_case(INBOX) && seen {
+                self.accts[a].inbox_unread = 0;
+            }
+            self.cmd(a, Cmd::MarkAll(f, seen));
+        }
+        self.info(format!("{} Alle als {} markiert", ic::ENVELOPE_OPEN, if seen { "gelesen" } else { "ungelesen" }));
+    }
+
+    /// Regel anlegen, die neue Mails in `target` einsortiert (Bedingung trägt der Nutzer ein)
+    fn rule_for_folder(&mut self, acc: usize, target: Option<String>) {
+        let mut r = Rule::new();
+        if let Some(t) = &target {
+            let label = self.accts.get(acc).and_then(|a| a.folders.iter().find(|f| &f.name == t)).map_or_else(|| mime::decode_utf7(t), |f| folder_label(f).1);
+            r.name = format!("In „{label}“ einsortieren");
+            r.move_to = t.clone();
+        }
+        if self.multi() {
+            r.account = self.accts.get(acc).map(|a| a.cfg.email.clone()).unwrap_or_default();
+        }
+        self.rules.push(r);
+        self.rule_edit = Some(self.rules.len() - 1);
+        self.save_rules();
+        self.settings = Some(SettingsTab::Rules);
+    }
+
+    /// Nachrichten in einen anderen Ordner desselben Kontos verschieben
+    fn move_to(&mut self, mks: &[Mk], target: String) {
+        let Some(&(acc, _)) = mks.first() else { return };
+        let src = self.folder_of(acc);
+        let mks: Vec<Mk> = mks.iter().copied().filter(|m| m.0 == acc).collect();
+        if src == target {
+            return;
+        }
+        self.cmd(acc, Cmd::Move(src, mks.iter().map(|m| m.1).collect(), target.clone()));
+        self.drop_rows(&mks);
+        let label = self.accts.get(acc).and_then(|a| a.folders.iter().find(|f| f.name == target)).map_or_else(|| mime::decode_utf7(&target), |f| folder_label(f).1);
+        self.info(format!("{} {} verschoben nach „{label}“", ic::FOLDER_SIMPLE, count_label(mks.len())));
+    }
+
+    /// IMAP-Name für einen neuen Ordner: unter dem Oberordner, sonst dort, wo der Server eigene Ordner ablegt
+    fn new_folder_name(&self, acc: usize, parent: Option<&str>, leaf: &str) -> String {
+        let folders = self.accts.get(acc).map(|a| a.folders.as_slice()).unwrap_or(&[]);
+        let delim = folders.iter().find_map(|f| f.delim.clone()).unwrap_or_else(|| "/".into());
+        let leaf = mime::encode_utf7(&leaf.replace(delim.as_str(), "-"));
+        match parent {
+            Some(p) => format!("{p}{delim}{leaf}"),
+            None => {
+                // Server wie Courier/ältere Dovecot erlauben eigene Ordner nur unter INBOX
+                let prefix = format!("INBOX{delim}");
+                let own: Vec<&Folder> = folders.iter().filter(|f| f.role != Role::Inbox).collect();
+                if !own.is_empty() && own.iter().all(|f| f.name.starts_with(&prefix)) {
+                    format!("{prefix}{leaf}")
+                } else {
+                    leaf
                 }
             }
         }
-        self.info(format!("{} Gelöscht", ic::TRASH));
     }
+
+    fn folder_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.folder_dlg else { return };
+        let t = self.theme;
+        let mut result = None;
+        let (title, hint, ok) = match &d.kind {
+            FolderOp::New(None) => ("Neuer Ordner".to_string(), None, "Anlegen"),
+            FolderOp::New(Some(p)) => ("Neuer Unterordner".to_string(), Some(format!("in „{}“", mime::decode_utf7(p))), "Anlegen"),
+            FolderOp::Rename(n) => ("Ordner umbenennen".to_string(), Some(mime::decode_utf7(n)), "Umbenennen"),
+            FolderOp::Delete(n) => (format!("„{}“ löschen?", mime::decode_utf7(n)), None, "Löschen"),
+        };
+        let modal = egui::Modal::new(Id::unique("folder-dlg")).show(ctx, |ui| {
+            ui.set_width(dlg_width(ui));
+            ui.label(RichText::new(title).size(17.0).family(bold()));
+            if let Some(h) = &hint {
+                ui.label(RichText::new(h).size(12.5).color(t.weak));
+            }
+            ui.add_space(8.0);
+            let delete = matches!(d.kind, FolderOp::Delete(_));
+            if delete {
+                ui.label(RichText::new("Der Ordner wird samt aller Nachrichten und Unterordner auf dem Server gelöscht. Das lässt sich nicht rückgängig machen.").color(t.danger));
+            } else {
+                let r = ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Name, z. B. Rechnungen").desired_width(f32::INFINITY));
+                if d.focus {
+                    r.request_focus();
+                    d.focus = false;
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let valid = delete || !d.text.trim().is_empty();
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.add_enabled_ui(valid, |ui| accent_button(ui, &t, ok)).inner.clicked() || (valid && enter) {
+                    result = Some(true);
+                }
+                if ui.button("Abbrechen").clicked() {
+                    result = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && result.is_none() {
+            result = Some(false);
+        }
+        match result {
+            Some(true) => {
+                let d = self.folder_dlg.take().expect("Dialog offen");
+                let leaf = d.text.trim().to_string();
+                let cmd = match &d.kind {
+                    FolderOp::New(parent) => Cmd::CreateFolder(self.new_folder_name(d.acc, parent.as_deref(), &leaf)),
+                    FolderOp::Rename(old) => {
+                        let delim = self.accts.get(d.acc).and_then(|a| a.folders.iter().find(|f| &f.name == old)).and_then(|f| f.delim.clone());
+                        let parent = delim.as_deref().and_then(|dl| old.rsplit_once(dl).map(|(p, _)| p.to_string()));
+                        let new = self.new_folder_name(d.acc, parent.as_deref(), &leaf);
+                        if !self.unified && self.acc == d.acc && self.current == *old {
+                            self.open_folder(d.acc, INBOX.into());
+                        }
+                        Cmd::RenameFolder(old.clone(), new)
+                    }
+                    FolderOp::Delete(name) => {
+                        if !self.unified && self.acc == d.acc && (self.current == *name || self.current.starts_with(name.as_str())) {
+                            self.open_folder(d.acc, INBOX.into());
+                        }
+                        Cmd::DeleteFolder(name.clone())
+                    }
+                };
+                self.cmd(d.acc, cmd);
+            }
+            Some(false) => self.folder_dlg = None,
+            None => {}
+        }
+    }
+
     fn compose(&mut self, acc: usize, draft: Draft) {
         let id = self.next_id;
         self.next_id += 1;
@@ -1002,6 +1284,9 @@ impl RivetApp {
                 if i.consume_key(Modifiers::NONE, Key::U) {
                     act.push("unread");
                 }
+                if i.consume_key(cmd, Key::A) {
+                    act.push("select_all");
+                }
             }
         });
         for a in act {
@@ -1030,14 +1315,20 @@ impl RivetApp {
                 }
                 "refresh" => self.refresh_view(),
                 "down" => self.move_selection(1),
+                "select_all" if !self.view.is_empty() => {
+                    self.marked = self.view.iter().map(|&i| (self.headers[i].acc, self.headers[i].uid)).collect();
+                    if self.selected.is_none() {
+                        self.selected = self.marked.first().copied();
+                    }
+                }
                 "up" => self.move_selection(-1),
-                "delete" => self.confirm_delete = self.selected,
+                "delete" => self.confirm_delete = Some(self.picked()).filter(|v| !v.is_empty()),
                 "source" => {
                     if let Some(m) = self.selected.and_then(|u| self.bodies.get(&u)) {
                         self.source = Some((m.subject.clone(), m.raw.clone()));
                     }
                 }
-                "unread" => self.selected.into_iter().for_each(|u| self.toggle_seen(u)),
+                "unread" => self.toggle_seen_picked(),
                 _ => {}
             }
         }
@@ -1047,6 +1338,40 @@ impl RivetApp {
             self.prefs.zoom = z;
             config::save_prefs(&self.prefs);
         }
+    }
+
+    /// Beim Ziehen von Mails: Karte am Mauszeiger (Betreff bzw. Anzahl, gestapelt), blendet ein
+    fn drag_preview(&self, ctx: &egui::Context) {
+        let payload = egui::DragAndDrop::payload::<MailDrag>(ctx);
+        let k = ctx.animate_bool_with_time(Id::unique("mail-drag"), payload.is_some(), 0.15);
+        let (Some(d), Some(pos)) = (payload, ctx.pointer_latest_pos()) else { return };
+        if k <= 0.0 || d.0.is_empty() {
+            return;
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let t = self.theme;
+        let n = d.0.len();
+        let text = if n == 1 {
+            self.headers.iter().find(|h| (h.acc, h.uid) == d.0[0]).map(|h| if h.subject.is_empty() { "(kein Betreff)".to_string() } else { h.subject.clone() }).unwrap_or_default()
+        } else {
+            format!("{n} Nachrichten")
+        };
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("mail-drag-layer")));
+        let a = |c: Color32| c.gamma_multiply(k);
+        let galley = p.layout_no_wrap(text, FontId::proportional(13.5), a(t.text));
+        let w = (galley.size().x + 52.0).clamp(140.0, 320.0);
+        // schwebt leicht hinein (8 px Versatz → Endposition)
+        let r = Rect::from_min_size(pos + Vec2::new(14.0, 10.0 + 8.0 * (1.0 - k)), Vec2::new(w, 36.0));
+        let back = (n > 1).then_some(if n > 2 { 2 } else { 1 }).unwrap_or(0);
+        for i in (1..=back).rev() {
+            let o = Vec2::splat(4.0 * i as f32);
+            p.rect(r.translate(o), 8.0, a(t.surface), Stroke::new(1.0, a(t.border)), egui::StrokeKind::Inside);
+        }
+        p.add(egui::epaint::RectShape::filled(r.expand(4.0).translate(Vec2::new(0.0, 3.0)), 12.0, Color32::from_black_alpha((60.0 * k) as u8)).with_blur_width(10.0));
+        p.rect(r, 8.0, a(t.bg), Stroke::new(1.5, a(t.accent)), egui::StrokeKind::Inside);
+        p.text(r.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, if n == 1 { ic::ENVELOPE_SIMPLE } else { ic::STACK }, FontId::proportional(16.0), a(t.accent));
+        let clip = r.shrink2(Vec2::new(10.0, 0.0));
+        p.with_clip_rect(clip).galley(Pos2::new(r.left() + 38.0, r.center().y - galley.size().y / 2.0), galley, a(t.text));
     }
 
     fn drops(&mut self, ctx: &egui::Context) {
@@ -1078,6 +1403,7 @@ impl RivetApp {
     fn header(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let has_sel = self.selected.is_some();
+        let one = has_sel && !self.multi_sel();
         // Kopfzeile = Titelleiste: ziehen verschiebt das Fenster, Doppelklick maximiert.
         // (zuerst angelegt, damit Knöpfe und Suchfeld darüber Vorrang haben)
         let bar = ui.interact(ui.max_rect().expand2(Vec2::new(14.0, 8.0)), ui.scope_id().with("titelleiste"), Sense::click_and_drag());
@@ -1103,21 +1429,21 @@ impl RivetApp {
             }
             ui.add_space(6.0);
             let sel = self.selected;
-            if tool(ui, ic::ARROW_BEND_UP_LEFT, "Antworten (Strg+R)", has_sel) {
+            if tool(ui, ic::ARROW_BEND_UP_LEFT, "Antworten (Strg+R)", one) {
                 self.respond(sel.unwrap_or_default(), Kind::Reply);
             }
-            if tool(ui, ic::ARROW_BEND_DOUBLE_UP_LEFT, "Allen antworten (Strg+Umschalt+R)", has_sel) {
+            if tool(ui, ic::ARROW_BEND_DOUBLE_UP_LEFT, "Allen antworten (Strg+Umschalt+R)", one) {
                 self.respond(sel.unwrap_or_default(), Kind::ReplyAll);
             }
-            if tool(ui, ic::ARROW_BEND_UP_RIGHT, "Weiterleiten (Strg+L)", has_sel) {
+            if tool(ui, ic::ARROW_BEND_UP_RIGHT, "Weiterleiten (Strg+L)", one) {
                 self.respond(sel.unwrap_or_default(), Kind::Forward);
             }
             separator_v(ui, &t);
             if tool(ui, ic::ENVELOPE_SIMPLE, "Gelesen/Ungelesen (U)", has_sel) {
-                self.toggle_seen(sel.unwrap_or_default());
+                self.toggle_seen_picked();
             }
             if tool(ui, ic::TRASH, "Löschen (Entf)", has_sel) {
-                self.confirm_delete = sel;
+                self.confirm_delete = Some(self.picked());
             }
             separator_v(ui, &t);
             if tool(ui, ic::ARROWS_CLOCKWISE, "Aktualisieren (F5)", self.accts.iter().any(|a| a.backend.is_some())) {
@@ -1192,24 +1518,46 @@ impl RivetApp {
         ui.label(RichText::new("POSTFÄCHER").size(11.0).color(t.weak).family(bold()));
         ui.add_space(2.0);
         let mut open: Option<(usize, String)> = None;
+        let mut side: Option<SideAct> = None;
+        let mut drop_on: Option<(Vec<Mk>, String)> = None;
         let mut unified = false;
         let multi = self.multi();
         let card_h = if multi { 20.0 + 40.0 * self.accts.len() as f32 } else { 66.0 };
         let max_h = (ui.available_height() - card_h).max(120.0);
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h).show(ui, |ui| {
             if multi {
-                if nav_item(ui, &t, ic::TRAY, "Alle Posteingänge", self.unified, self.total_unread(), 0.0).clicked() {
+                let r = nav_item(ui, &t, ic::TRAY, "Alle Posteingänge", self.unified, self.total_unread(), 0.0);
+                if r.clicked() {
                     unified = true;
                 }
+                r.context_menu(|ui| {
+                    if ui.button(format!("{}  Alle als gelesen markieren", ic::ENVELOPE_OPEN)).clicked() {
+                        side = Some(SideAct::MarkAll(None, None, true));
+                    }
+                    if ui.button(format!("{}  Alle als ungelesen markieren", ic::ENVELOPE_SIMPLE)).clicked() {
+                        side = Some(SideAct::MarkAll(None, None, false));
+                    }
+                });
             }
             for (ai, a) in self.accts.iter().enumerate() {
                 if multi {
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    let head = ui.horizontal(|ui| {
                         ui.add_space(4.0);
                         let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 14.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(2), avatar_color(&a.cfg.email));
                         ui.add(egui::Label::new(RichText::new(a.cfg.email.to_uppercase()).size(10.5).color(t.weak).family(bold())).truncate());
+                    });
+                    head.response.interact(Sense::click()).context_menu(|ui| {
+                        if ui.button(format!("{}  Neuer Ordner …", ic::FOLDER_PLUS)).clicked() {
+                            side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::New(None), text: String::new(), focus: true }));
+                        }
+                        if ui.button(format!("{}  Posteingang als gelesen markieren", ic::ENVELOPE_OPEN)).clicked() {
+                            side = Some(SideAct::MarkAll(Some(ai), None, true));
+                        }
+                        if ui.button(format!("{}  Regel für dieses Konto …", ic::FUNNEL)).clicked() {
+                            side = Some(SideAct::Rule(ai, None));
+                        }
                     });
                     ui.add_space(2.0);
                 }
@@ -1221,18 +1569,9 @@ impl RivetApp {
                     continue;
                 }
                 for f in &a.folders {
-                    let (icon, mut label) = folder_label(f);
-                    let mut depth = 0.0;
-                    if f.role == Role::Other {
-                        // eingerückt nur, wenn der Oberordner existiert – sonst voller Pfad
-                        if let Some((parent, _)) = f.display.rsplit_once(['/', '.']) {
-                            if a.folders.iter().any(|o| o.display == parent) {
-                                depth = f.display.matches(['/', '.']).count() as f32;
-                            } else {
-                                label = f.display.clone();
-                            }
-                        }
-                    }
+                    let (icon, label) = folder_label(f);
+                    // Unterordner eingerückt unter ihrem Oberordner (Reihenfolge kommt aus backend::tree_order)
+                    let depth = f.depth as f32;
                     let badge = if f.role == Role::Inbox {
                         a.inbox_unread
                     } else if is_cur(&f.name) {
@@ -1241,12 +1580,84 @@ impl RivetApp {
                         0
                     };
                     let badge = if matches!(f.role, Role::Sent | Role::Trash | Role::Drafts) { 0 } else { badge };
-                    if nav_item(ui, &t, icon, &label, is_cur(&f.name), badge, depth * 12.0).clicked() {
+                    let r = nav_item(ui, &t, icon, &label, is_cur(&f.name), badge, depth * 12.0);
+                    if r.clicked() {
                         open = Some((ai, f.name.clone()));
                     }
+                    // Mail hierher ziehen = verschieben (nur innerhalb des Kontos)
+                    // Ziel beim Darüberziehen sanft hervorheben
+                    let over = r.dnd_hover_payload::<MailDrag>().is_some_and(|d| d.0.first().is_some_and(|m| m.0 == ai));
+                    let k = ui.ctx().animate_bool_with_time(r.id.with("drop"), over, 0.12);
+                    if k > 0.0 {
+                        let rr = r.rect.expand(2.0 * k);
+                        ui.painter().rect_filled(rr, 8.0, t.accent_a((40.0 * k) as u8));
+                        ui.painter().rect_stroke(rr, 8.0, Stroke::new(2.0, t.accent_a((255.0 * k) as u8)), egui::StrokeKind::Inside);
+                    }
+                    if let Some(d) = r.dnd_release_payload::<MailDrag>().filter(|d| d.0.first().is_some_and(|m| m.0 == ai)) {
+                        drop_on = Some((d.0.clone(), f.name.clone()));
+                    }
+                    let own = f.role == Role::Other;
+                    r.context_menu(|ui| {
+                        if ui.button(format!("{}  Alle als gelesen markieren", ic::ENVELOPE_OPEN)).clicked() {
+                            side = Some(SideAct::MarkAll(Some(ai), Some(f.name.clone()), true));
+                        }
+                        if ui.button(format!("{}  Alle als ungelesen markieren", ic::ENVELOPE_SIMPLE)).clicked() {
+                            side = Some(SideAct::MarkAll(Some(ai), Some(f.name.clone()), false));
+                        }
+                        ui.separator();
+                        let rule_target = (!matches!(f.role, Role::Inbox | Role::Sent | Role::Drafts | Role::Trash)).then(|| f.name.clone());
+                        let rule_label = if rule_target.is_some() { "Regel: hierher einsortieren …" } else { "Regel erstellen …" };
+                        if ui.button(format!("{}  {rule_label}", ic::FUNNEL)).clicked() {
+                            side = Some(SideAct::Rule(ai, rule_target));
+                        }
+                        ui.separator();
+                        if ui.button(format!("{}  Unterordner anlegen …", ic::FOLDER_PLUS)).clicked() {
+                            side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::New(Some(f.name.clone())), text: String::new(), focus: true }));
+                        }
+                        if ui.button(format!("{}  Neuer Ordner …", ic::PLUS)).clicked() {
+                            side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::New(None), text: String::new(), focus: true }));
+                        }
+                        if own {
+                            if ui.button(format!("{}  Umbenennen …", ic::PENCIL_SIMPLE)).clicked() {
+                                side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::Rename(f.name.clone()), text: f.leaf().to_string(), focus: true }));
+                            }
+                            if ui.button(RichText::new(format!("{}  Ordner löschen …", ic::TRASH)).color(t.danger)).clicked() {
+                                side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::Delete(f.name.clone()), text: String::new(), focus: false }));
+                            }
+                        }
+                    });
+                }
+                let r = ui.add(egui::Button::new(RichText::new(format!("{}  Neuer Ordner", ic::PLUS)).size(12.5).color(t.weak)).frame(false));
+                if r.on_hover_text("Ordner zum Sortieren anlegen").clicked() {
+                    side = Some(SideAct::Folder(FolderDlg { acc: ai, kind: FolderOp::New(None), text: String::new(), focus: true }));
                 }
             }
+            // freie Fläche darunter: allgemeines Menü
+            let h = ui.available_height().max(40.0);
+            let (_, rest) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+            let acc0 = if self.unified { self.default_acc() } else { self.acc };
+            rest.context_menu(|ui| {
+                if !self.accts.is_empty() && ui.button(format!("{}  Neuer Ordner …", ic::FOLDER_PLUS)).clicked() {
+                    side = Some(SideAct::Folder(FolderDlg { acc: acc0, kind: FolderOp::New(None), text: String::new(), focus: true }));
+                }
+                if !self.accts.is_empty() && ui.button(format!("{}  Alle Posteingänge als gelesen markieren", ic::ENVELOPE_OPEN)).clicked() {
+                    side = Some(SideAct::MarkAll(None, None, true));
+                }
+                if ui.button(format!("{}  Regeln verwalten …", ic::FUNNEL)).clicked() {
+                    side = Some(SideAct::Rules);
+                }
+            });
         });
+        match side {
+            Some(SideAct::Folder(d)) => self.folder_dlg = Some(d),
+            Some(SideAct::MarkAll(acc, folder, seen)) => self.mark_all(acc, folder, seen),
+            Some(SideAct::Rule(acc, target)) => self.rule_for_folder(acc, target),
+            Some(SideAct::Rules) => self.settings = Some(SettingsTab::Rules),
+            None => {}
+        }
+        if let Some((mks, f)) = drop_on {
+            self.move_to(&mks, f);
+        }
         if unified {
             self.open_unified();
         }
@@ -1363,8 +1774,11 @@ impl RivetApp {
         if let Some(o) = self.list_offset.take() {
             sa = sa.vertical_scroll_offset(o);
         }
-        let mut clicked: Option<Mk> = None;
-        let mut action: Option<(Mk, &str)> = None;
+        let mut clicked: Option<(Mk, Modifiers)> = None;
+        let mut action: Option<(Vec<Mk>, &str)> = None;
+        let mut move_req: Option<(Vec<Mk>, String)> = None;
+        let mods = ui.input(|i| i.modifiers);
+        let dragging = egui::DragAndDrop::payload::<MailDrag>(ui.ctx());
         // im gemeinsamen Posteingang: Farbstreifen des Kontos
         let stripes: Vec<Color32> = if self.unified && self.multi() { self.accts.iter().map(|a| avatar_color(&a.cfg.email)).collect() } else { vec![] };
         let out = sa.show_rows(ui, rh, self.view.len(), |ui, range| {
@@ -1372,53 +1786,99 @@ impl RivetApp {
             for vi in range {
                 let h = &self.headers[self.view[vi]];
                 let uid = (h.acc, h.uid);
-                let sel = Some(uid) == self.selected;
-                let resp = message_row(ui, &t, h, sel, self.prefs.compact, rh);
+                let in_multi = self.marked.contains(&uid);
+                let sel = if self.marked.is_empty() { Some(uid) == self.selected } else { in_multi };
+                // Rechtsklick/Ziehen auf eine markierte Zeile wirkt auf alle markierten
+                let group: Vec<Mk> = if in_multi && self.multi_sel() { self.marked.clone() } else { vec![uid] };
+                let resp = message_row(ui, &t, h, sel, self.prefs.compact, rh).interact(Sense::click_and_drag());
+                // gezogene Zeilen abdunkeln, damit man sieht, was gerade mitgenommen wird
+                if dragging.as_ref().is_some_and(|d| d.0.contains(&uid)) {
+                    ui.painter().rect_filled(resp.rect.shrink2(Vec2::new(6.0, 2.0)), 8.0, t.bg.gamma_multiply(0.55));
+                }
+                if resp.dragged() {
+                    let same: Vec<Mk> = group.iter().copied().filter(|m| m.0 == uid.0).collect();
+                    resp.dnd_set_drag_payload(MailDrag(same));
+                }
                 if let Some(&c) = stripes.get(h.acc) {
                     let r = resp.rect.shrink2(Vec2::new(6.0, 2.0));
                     ui.painter().rect_filled(Rect::from_min_size(r.min + Vec2::new(0.0, 8.0), Vec2::new(3.0, r.height() - 16.0)), CornerRadius::same(2), c);
                 }
                 if resp.clicked() {
-                    clicked = Some(uid);
+                    clicked = Some((uid, mods));
                 }
                 let seen = h.seen;
+                let n = group.len();
                 resp.context_menu(|ui| {
-                    if ui.button(format!("{}  Antworten", ic::ARROW_BEND_UP_LEFT)).clicked() {
-                        action = Some((uid, "reply"));
+                    if n > 1 {
+                        ui.label(RichText::new(format!("{n} Nachrichten")).size(12.0).color(t.weak));
+                        if ui.button(format!("{}  Als gelesen markieren", ic::ENVELOPE_OPEN)).clicked() {
+                            action = Some((group.clone(), "read"));
+                        }
+                        if ui.button(format!("{}  Als ungelesen markieren", ic::ENVELOPE_SIMPLE)).clicked() {
+                            action = Some((group.clone(), "unread"));
+                        }
+                    } else {
+                        if ui.button(format!("{}  Antworten", ic::ARROW_BEND_UP_LEFT)).clicked() {
+                            action = Some((group.clone(), "reply"));
+                        }
+                        if ui.button(format!("{}  Allen antworten", ic::ARROW_BEND_DOUBLE_UP_LEFT)).clicked() {
+                            action = Some((group.clone(), "all"));
+                        }
+                        if ui.button(format!("{}  Weiterleiten", ic::ARROW_BEND_UP_RIGHT)).clicked() {
+                            action = Some((group.clone(), "fwd"));
+                        }
+                        ui.separator();
+                        let l = if seen { "Als ungelesen markieren" } else { "Als gelesen markieren" };
+                        if ui.button(format!("{}  {l}", ic::ENVELOPE_SIMPLE)).clicked() {
+                            action = Some((group.clone(), "seen"));
+                        }
                     }
-                    if ui.button(format!("{}  Allen antworten", ic::ARROW_BEND_DOUBLE_UP_LEFT)).clicked() {
-                        action = Some((uid, "all"));
+                    let here = if self.unified { INBOX.to_string() } else { self.current.clone() };
+                    let targets: Vec<(String, String)> = self
+                        .accts
+                        .get(uid.0)
+                        .map(|a| a.folders.iter().filter(|f| f.name != here && f.role != Role::Trash).map(|f| (f.name.clone(), format!("{}{}", "      ".repeat(f.depth as usize), folder_label(f).1))).collect())
+                        .unwrap_or_default();
+                    // Verschieben geht nur innerhalb eines Kontos
+                    if !targets.is_empty() && group.iter().all(|m| m.0 == uid.0) {
+                        ui.menu_button(format!("{}  Verschieben nach", ic::FOLDER_SIMPLE), |ui| {
+                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                for (name, label) in &targets {
+                                    if ui.button(label).clicked() {
+                                        move_req = Some((group.clone(), name.clone()));
+                                    }
+                                }
+                            });
+                        });
                     }
-                    if ui.button(format!("{}  Weiterleiten", ic::ARROW_BEND_UP_RIGHT)).clicked() {
-                        action = Some((uid, "fwd"));
-                    }
-                    ui.separator();
-                    let l = if seen { "Als ungelesen markieren" } else { "Als gelesen markieren" };
-                    if ui.button(format!("{}  {l}", ic::ENVELOPE_SIMPLE)).clicked() {
-                        action = Some((uid, "seen"));
-                    }
-                    if ui.button(format!("{}  Regel erstellen …", ic::FUNNEL)).clicked() {
-                        action = Some((uid, "rule"));
+                    if n == 1 && ui.button(format!("{}  Regel erstellen …", ic::FUNNEL)).clicked() {
+                        action = Some((group.clone(), "rule"));
                     }
                     if ui.button(RichText::new(format!("{}  Löschen", ic::TRASH)).color(t.danger)).clicked() {
-                        action = Some((uid, "delete"));
+                        action = Some((group.clone(), "delete"));
                     }
                 });
             }
         });
         self.list_view_h = out.inner_rect.height();
         self.list_scroll = out.state.clamped_offset().y;
-        if let Some(u) = clicked {
-            self.select(u);
+        if let Some((u, m)) = clicked {
+            self.click_row(u, m);
         }
-        if let Some((u, a)) = action {
+        if let Some((g, f)) = move_req {
+            self.move_to(&g, f);
+        }
+        if let Some((g, a)) = action {
+            let u = g[0];
             match a {
                 "reply" => self.respond(u, Kind::Reply),
                 "all" => self.respond(u, Kind::ReplyAll),
                 "fwd" => self.respond(u, Kind::Forward),
                 "seen" => self.toggle_seen(u),
+                "read" => self.set_seen(&g, true),
+                "unread" => self.set_seen(&g, false),
                 "rule" => self.rule_from_mail(u),
-                "delete" => self.confirm_delete = Some(u),
+                "delete" => self.confirm_delete = Some(g),
                 _ => {}
             }
         }
@@ -1426,6 +1886,31 @@ impl RivetApp {
 
     fn reader(&mut self, ui: &mut Ui) {
         let t = self.theme;
+        if self.multi_sel() {
+            let n = self.marked.len();
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() / 2.0 - 80.0);
+                ui.label(RichText::new(ic::STACK).size(44.0).color(t.weak));
+                ui.label(RichText::new(format!("{n} Nachrichten ausgewählt")).size(17.0).family(bold()));
+                ui.label(RichText::new("Strg+Klick: einzeln dazu/weg · Umschalt+Klick: Bereich").size(12.0).color(t.weak));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let w = 3.0 * 150.0;
+                    ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                    let p = self.picked();
+                    if ui.button(format!("{}  Als gelesen", ic::ENVELOPE_OPEN)).clicked() {
+                        self.set_seen(&p, true);
+                    }
+                    if ui.button(format!("{}  Als ungelesen", ic::ENVELOPE_SIMPLE)).clicked() {
+                        self.set_seen(&p, false);
+                    }
+                    if ui.button(RichText::new(format!("{}  Löschen", ic::TRASH)).color(t.danger)).clicked() {
+                        self.confirm_delete = Some(p);
+                    }
+                });
+            });
+            return;
+        }
         let Some(mk) = self.selected else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
@@ -1591,7 +2076,7 @@ impl RivetApp {
             Some("reply") => self.respond(mk, Kind::Reply),
             Some("all") => self.respond(mk, Kind::ReplyAll),
             Some("fwd") => self.respond(mk, Kind::Forward),
-            Some("delete") => self.confirm_delete = Some(mk),
+            Some("delete") => self.confirm_delete = Some(vec![mk]),
             Some("images") => {
                 self.remote_ok.insert((self.view_key(acc), uid));
             }
@@ -1658,14 +2143,9 @@ impl RivetApp {
         for (idx, c) in self.composers.iter_mut().enumerate() {
             let title = if c.draft.subject.trim().is_empty() { "Neue Nachricht".to_string() } else { c.draft.subject.clone() };
             let offset = (idx as f32) * 28.0;
-            egui::Window::new(RichText::new(format!("{}  {title}", ic::PENCIL_SIMPLE_LINE)).family(bold()))
-                .id(Id::unique(("composer", c.id)))
-                .default_size([700.0, 560.0])
-                .min_size([420.0, 320.0])
-                .default_pos(ctx.content_rect().center() - Vec2::new(350.0 - offset, 300.0 - offset))
-                .collapsible(false)
-                .resizable(true)
+            app_window(ctx, RichText::new(format!("{}  {title}", ic::PENCIL_SIMPLE_LINE)).family(bold()), Id::unique(("composer", c.id)), offset)
                 .show(ctx, |ui| {
+                    ui.set_min_height(ui.available_height()); // feste Fensterhöhe, auch bei wenig Inhalt
                     ui.add_enabled_ui(!c.sending, |ui| {
                         let field = |ui: &mut Ui, label: &str, v: &mut String, focus: bool| {
                             ui.horizontal(|ui| {
@@ -1820,12 +2300,10 @@ impl RivetApp {
             let end = raw.len().min(MAX_SHOWN);
             String::from_utf8_lossy(&raw[..end]).into_owned()
         };
-        egui::Window::new(RichText::new(format!("{}  Quelltext", ic::FILE_CODE)).size(16.0).family(bold()))
+        app_window(ctx, RichText::new(format!("{}  Quelltext", ic::FILE_CODE)).family(bold()), Id::unique("source"), 0.0)
             .open(&mut open)
-            .default_size([760.0, 560.0])
-            .collapsible(false)
-            .resizable(true)
             .show(ctx, |ui| {
+                ui.set_min_height(ui.available_height()); // feste Fensterhöhe, auch bei wenig Inhalt
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(RichText::new(if subject.is_empty() { "(kein Betreff)" } else { &subject }).color(t.weak)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1867,15 +2345,10 @@ impl RivetApp {
         let mut prefs_changed = false;
         let mut pick: Option<Option<usize>> = None;
         let mut remove: Option<usize> = None;
-        egui::Window::new(RichText::new(format!("{}  Einstellungen", ic::GEAR_SIX)).family(bold()))
-            .id(Id::unique("settings"))
+        app_window(ctx, RichText::new(format!("{}  Einstellungen", ic::GEAR_SIX)).family(bold()), Id::unique("settings"), 0.0)
             .open(&mut open)
-            .default_size([680.0, 560.0])
-            .max_width(760.0)
-            .collapsible(false)
-            .resizable(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.set_min_height(ui.available_height()); // feste Fensterhöhe, auch bei wenig Inhalt
                 ui.horizontal(|ui| {
                     for (k, l) in [
                         (SettingsTab::Look, "Darstellung"),
@@ -2094,6 +2567,7 @@ impl RivetApp {
             if self.selected.is_some_and(|(a, u)| a == acc && gone.contains(&u)) {
                 self.selected = None;
             }
+            self.marked.retain(|&(a, u)| !(a == acc && gone.contains(&u)));
             self.view_dirty = true;
         }
         let mut msg = format!("{} Regeln: {touched} Nachricht{} bearbeitet", ic::FUNNEL, if touched == 1 { "" } else { "en" });
@@ -2144,9 +2618,39 @@ impl RivetApp {
     }
 
     fn save_rules(&mut self) {
+        Self::sync_body_terms(&self.rules);
         if let Err(e) = rules::save(&self.rules) {
             self.error(format!("Regeln nicht gespeichert: {e:#}"));
         }
+    }
+
+    /// Suchbegriffe der „Mailtext“-Bedingungen an die Mailserver-Threads weitergeben
+    fn sync_body_terms(r: &[Rule]) {
+        if let Ok(mut t) = crate::backend::BODY_TERMS.write() {
+            *t = rules::body_terms(r);
+        }
+    }
+
+    /// Vorlage „Newsletter einsortieren“: Ordner „Newsletter“ suchen oder anlegen, Regel öffnen
+    fn newsletter_rule(&mut self) {
+        let acc = if self.unified { self.default_acc() } else { self.acc };
+        let Some(a) = self.accts.get(acc) else { return };
+        let existing = a.folders.iter().find(|f| f.leaf().eq_ignore_ascii_case("newsletter")).map(|f| f.name.clone());
+        let target = match existing {
+            Some(n) => n,
+            None => {
+                let n = self.new_folder_name(acc, None, "Newsletter");
+                self.cmd(acc, Cmd::CreateFolder(n.clone()));
+                n
+            }
+        };
+        let mut r = rules::newsletter_rule(target);
+        if self.multi() {
+            r.account = self.accts[acc].cfg.email.clone();
+        }
+        self.rules.push(r);
+        self.rule_edit = Some(self.rules.len() - 1);
+        self.save_rules();
     }
 
     /// Neue Regel „Mails von …“ aus einer Nachricht anlegen und im Editor öffnen
@@ -2171,6 +2675,13 @@ impl RivetApp {
                 self.rules.push(Rule::new());
                 self.rule_edit = Some(self.rules.len() - 1);
                 changed = true;
+            }
+            if ui
+                .add_enabled(!self.accts.is_empty(), egui::Button::new(format!("{}  Vorlage: Newsletter", ic::NEWSPAPER)))
+                .on_hover_text("Mails mit „unsubscribe“ oder „abmelden“ im Text in den Ordner „Newsletter“ verschieben")
+                .clicked()
+            {
+                self.newsletter_rule();
             }
             if ui
                 .add_enabled(self.rules.iter().any(|r| r.enabled) && !self.accts.is_empty(), egui::Button::new(format!("{}  Jetzt auf Posteingang anwenden", ic::PLAY)))
@@ -2315,16 +2826,25 @@ impl RivetApp {
                         changed |= ui.selectable_value(&mut c.field, f, f.label()).changed();
                     }
                 });
+                // im Mailtext sucht der Server: nur „enthält“ / „enthält nicht“
+                if c.field == rules::Field::Body && !matches!(c.op, rules::Op::Contains | rules::Op::NotContains) {
+                    c.op = rules::Op::Contains;
+                    changed = true;
+                }
+                let ops: &[rules::Op] = if c.field == rules::Field::Body { &[rules::Op::Contains, rules::Op::NotContains] } else { &rules::Op::ALL };
                 egui::ComboBox::from_id_salt(id.with(("op", ci))).selected_text(c.op.label()).width(110.0).show_ui(ui, |ui| {
-                    for o in rules::Op::ALL {
+                    for &o in ops {
                         changed |= ui.selectable_value(&mut c.op, o, o.label()).changed();
                     }
                 });
-                let w = ui.available_width() - 34.0;
-                changed |= ui.add(egui::TextEdit::singleline(&mut c.value).hint_text("z. B. @firma.de").desired_width(w.max(80.0))).changed();
-                if ui.add_enabled(nc > 1, egui::Button::new(ic::X).small()).on_hover_text("Bedingung entfernen").clicked() {
-                    remove = Some(ci);
-                }
+                // von rechts: erst der Knopf, dann füllt das Feld exakt den Rest (sonst wächst das Fenster)
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(nc > 1, egui::Button::new(ic::X).small()).on_hover_text("Bedingung entfernen").clicked() {
+                        remove = Some(ci);
+                    }
+                    let hint = if c.field == rules::Field::Body { "z. B. unsubscribe" } else { "z. B. @firma.de" };
+                    changed |= ui.add(egui::TextEdit::singleline(&mut c.value).hint_text(hint).desired_width(ui.available_width().max(80.0))).changed();
+                });
             });
         }
         if let Some(ci) = remove {
@@ -2534,6 +3054,7 @@ impl RivetApp {
             return;
         }
         let gone = list.remove(i);
+        crate::backend::drop_disk_cache(&gone);
         if let Err(e) = config::save_all(&list) {
             self.form.result = Some(Err(format!("Speichern fehlgeschlagen: {e:#}")));
             return;
@@ -2588,16 +3109,21 @@ impl RivetApp {
     }
 
     fn confirm_delete_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mk) = self.confirm_delete else { return };
+        let Some(mks) = self.confirm_delete.clone() else { return };
         let t = self.theme;
-        let subject = self.headers.iter().find(|h| (h.acc, h.uid) == mk).map(|h| h.subject.clone()).unwrap_or_default();
+        let subject = match mks.as_slice() {
+            [mk] => self.headers.iter().find(|h| (h.acc, h.uid) == *mk).map(|h| h.subject.clone()).unwrap_or_default(),
+            _ => format!("{} Nachrichten", mks.len()),
+        };
+        let title = if mks.len() == 1 { "Nachricht löschen?".to_string() } else { format!("{} Nachrichten löschen?", mks.len()) };
+        let hint = if mks.len() == 1 { "Sie wird in den Papierkorb verschoben." } else { "Sie werden in den Papierkorb verschoben." };
         let mut result = None;
         let modal = egui::Modal::new(Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(RichText::new(format!("{}  Nachricht löschen?", ic::TRASH)).size(17.0).family(bold()));
+            ui.set_width(dlg_width(ui));
+            ui.label(RichText::new(format!("{}  {title}", ic::TRASH)).size(17.0).family(bold()));
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(subject).color(t.weak)).truncate());
-            ui.label(RichText::new("Sie wird in den Papierkorb verschoben.").size(12.5).color(t.weak));
+            ui.label(RichText::new(hint).size(12.5).color(t.weak));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if accent_button(ui, &t, "Löschen").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -2614,7 +3140,7 @@ impl RivetApp {
         match result {
             Some(true) => {
                 self.confirm_delete = None;
-                self.delete(mk);
+                self.delete(&mks);
             }
             Some(false) => self.confirm_delete = None,
             None => {}
@@ -2701,7 +3227,9 @@ impl eframe::App for RivetApp {
         self.settings_window(&ctx);
         self.source_window(&ctx);
         self.confirm_delete_dialog(&ctx);
+        self.folder_dialog(&ctx);
         self.drops(&ctx);
+        self.drag_preview(&ctx);
         self.update_title(&ctx);
         resize_edges(&ctx, &t);
         self.live.end_frame(&ctx);
@@ -3000,6 +3528,40 @@ fn nav_item(ui: &mut Ui, t: &Theme, icon: &str, label: &str, selected: bool, bad
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Gemeinsame Größe aller Fenster in der App (Verfassen, Quelltext, Einstellungen)
+const WIN_SIZE: Vec2 = Vec2::new(720.0, 560.0);
+const WIN_MIN: Vec2 = Vec2::new(440.0, 320.0);
+/// Mindestabstand eines Fensters zum Rand des Hauptfensters
+const WIN_GAP: f32 = 24.0;
+/// Breite kleiner Dialoge (Rückfragen, Ordnername)
+const DLG_W: f32 = 400.0;
+
+/// Fenster mit einheitlicher Ausgangsgröße, mittig, verschiebbar und größenveränderbar. Passt das
+/// Hauptfenster nicht, wird es kleiner angelegt und bleibt immer `WIN_GAP` vom Rand entfernt.
+fn app_window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, id: Id, cascade: f32) -> egui::Window<'a> {
+    let area = ctx.content_rect().shrink(WIN_GAP);
+    let size = WIN_SIZE.min(area.size());
+    egui::Window::new(title)
+        .id(id)
+        .default_size(size)
+        .min_size(WIN_MIN.min(area.size()))
+        .max_size(area.size())
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(area.center() + Vec2::splat(cascade))
+        .constrain_to(area)
+        .collapsible(false)
+        .resizable(true)
+}
+
+/// Breite kleiner Dialoge: fest, aber nie breiter als das Fenster abzüglich Rand
+fn dlg_width(ui: &Ui) -> f32 {
+    DLG_W.min(ui.ctx().content_rect().width() - 2.0 * WIN_GAP - 40.0).max(200.0)
+}
+
+fn count_label(n: usize) -> String {
+    if n == 1 { "Nachricht".into() } else { format!("{n} Nachrichten") }
+}
+
 fn folder_label(f: &Folder) -> (&'static str, String) {
     match f.role {
         Role::Inbox => (ic::TRAY, "Posteingang".into()),
@@ -3008,7 +3570,8 @@ fn folder_label(f: &Folder) -> (&'static str, String) {
         Role::Trash => (ic::TRASH, "Papierkorb".into()),
         Role::Junk => (ic::WARNING_OCTAGON, "Spam".into()),
         Role::Archive => (ic::ARCHIVE, "Archiv".into()),
-        Role::Other => (ic::FOLDER_SIMPLE, f.display.rsplit(['/', '.']).next().unwrap_or(&f.display).to_string()),
+        // Unterordner nur mit eigenem Namen (stehen eingerückt unter dem Oberordner), sonst voller Name
+        Role::Other => (ic::FOLDER_SIMPLE, if f.depth > 0 { f.leaf() } else { &f.display }.to_string()),
     }
 }
 

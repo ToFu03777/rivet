@@ -20,6 +20,11 @@
   Ohne WebKit (Paket `libwebkit2gtk-4.1-0`) greift ein eingebauter, schlanker Renderer.
 - **Datenschutz**: externe Inhalte (Bilder, Zählpixel, CSS-Hintergründe, Webfonts) erst nach Klick auf „Laden“ –
   doppelt gesperrt (Content-Security-Policy + Netzsperre); kein JavaScript, keine Weiterleitungen, Sandbox (bubblewrap)
+- **Schnell**: Ordnerlisten liegen zwischengespeichert in `~/.cache/rivet/headers/` (nur Kopfzeilen: Absender,
+  Betreff, Datum; nur für dich lesbar) und erscheinen sofort, auch beim Start. Abgeglichen werden nur Änderungen –
+  mit CONDSTORE gar nichts, wenn sich nichts getan hat. Neue ungelesene Mails (bis 1 MB) werden im Hintergrund
+  vorgeladen, ohne sie als gelesen zu markieren. Ordner werden nach dem Start im Hintergrund abgeglichen.
+  Mehrfachauswahl mit Strg/Umschalt+Klick, Strg+A
 - Antworten, Allen antworten, Weiterleiten (inkl. Anhängen), Löschen in den Papierkorb
 - **Regeln** (Einstellungen → Regeln, oder Rechtsklick auf eine Mail → „Regel erstellen …“): Bedingungen auf
   Von, An/Cc, Betreff (enthält / enthält nicht / ist / beginnt mit / endet mit; alle oder eine), Aktionen:
@@ -28,6 +33,9 @@
   Automatische Antworten: höchstens alle 4 Tage je Absender, nie an Newsletter/Listen/automatische Absender/noreply/dich
   selbst, mit `Auto-Submitted: auto-replied` (RFC 3834). Gespeichert in `~/.config/rivet/rules.toml`.
 - **Signatur** je Konto (Einstellungen → Signatur), wird beim Wechsel des Absenders mitgetauscht
+- **Eigene Ordner zum Sortieren**: „+ Neuer Ordner“ unter den Ordnern eines Kontos, Rechtsklick auf einen Ordner für
+  Unterordner, Umbenennen und Löschen (Umlaute erlaubt). Mails per Rechtsklick → „Verschieben nach“ oder per Drag & Drop
+  auf einen Ordner in der Seitenleiste einsortieren
 - Ordner werden per SPECIAL-USE erkannt (Gesendet, Entwürfe, Papierkorb, Spam, Archiv)
 - Gesendete Mails landen automatisch im Gesendet-Ordner
 - Suche, Filter „Ungelesen“, Kontextmenü, Tastenkürzel
@@ -89,7 +97,7 @@ cargo build --release
 cargo build --release --features testing && RIVET_TEST_PLAIN=1 ./target/release/rivet
 ```
 
-Das Feature `testing` ist im normalen Build nicht enthalten.
+Das Feature `testing` ist im normalen Build nicht enthalten. Ordner-Test gegen GreenMail: siehe Kommentar über `mod live` in `src/backend.rs`.
 
 `vendor/` enthält `imap-proto` 0.10.2 und `nom` 5.1.3 mit einer kleinen Korrektur
 (überzählige Semikolons in Makros), damit künftige Rust-Versionen sie weiter übersetzen.
